@@ -5,22 +5,21 @@
 local addonName, ns = ...
 
 if not (CLASSIC_API_VERSION
-        and C_Item and C_Item.GetItemQualityByID and C_Item.GetItemInfoInstant
+        and C_Item and C_Item.GetItemQualityByID and C_Item.GetItemIDForItemInfo
         and GameTooltip.GetItem and GameTooltip.HasItem and GameTooltip.HasUnit
+        and GameTooltip.GetSpell and GameTooltip.HasSpell and GetSpellSchool
         and GameTooltip.HookScript
         and GameTooltip.GetOwner and GameTooltip.GetAnchorType
-        and LE_SCRIPT_BINDING_TYPE_INTRINSIC_POSTCALL
         and Item and Item.CreateFromItemID and ItemMixin and ItemMixin.ContinueWithCancelOnItemLoad
-        and hooksecurefunc and wipe and strtrim and strmatch
+        and hooksecurefunc and wipe and strtrim and strmatch and strreplace
         and Enum and Enum.ItemQuality
         and C_ClassColor and C_ClassColor.GetClassColor and FillLocalizedClassList
-        and C_ColorUtil and C_ColorUtil.WrapTextInColor) then
+        and C_ColorUtil and C_ColorUtil.WrapTextInColor and C_ColorUtil.GenerateTextColorCode) then
     DEFAULT_CHAT_FRAME:AddMessage("|cFFFF66FFChromatic|r: ClassicAPI is required but was not found. Chromatic is disabled.")
     do return end
 end
 
 local strfind   = string.find
-local strgsub   = string.gsub
 local strlower  = string.lower
 local strsub    = string.sub
 local strlen    = string.len
@@ -29,13 +28,12 @@ local strmatch  = strmatch
 local getglobal = getglobal
 local type      = type
 local WrapTextInColor = C_ColorUtil.WrapTextInColor
+local GenerateTextColorCode = C_ColorUtil.GenerateTextColorCode
+local strreplace = strreplace
+local GetItemIDForItemInfo = C_Item.GetItemIDForItemInfo
 
 -- Chromatic's own frames are made with this, so they skip the CreateFrame hook.
 local origCreateFrame = CreateFrame
-
--- Tooltip hooks go on the postcall part of a script: it runs after every
--- handler, and another addon's SetScript cannot remove it.
-local POSTCALL = LE_SCRIPT_BINDING_TYPE_INTRINSIC_POSTCALL
 
 -- Tooltip methods read from the widget method table, because some addons put
 -- a plain field with the same name on their tooltip (ATSW's tooltip.NumLines).
@@ -119,33 +117,40 @@ local DEFAULTS = {
     borders      = true,
     classcolor   = true,
     elementcolor = true,
+    damagecolor  = false,
     advanced     = false,
 }
 
-local cfgBorders, cfgClassColor, cfgElementColor = true, true, true
+local cfgBorders, cfgClassColor, cfgElementColor, cfgDamageColor = true, true, true, true
 
 -- Element coloring results, cached by line text. A full cache replaces its
 -- oldest entry rather than starting over.
 local lineResultCache = {}
+local lineSchoolCache = {}
 local cacheKeys       = {}
 local cacheCursor     = 0
 local LINE_CACHE_MAX  = 512
 
 local function WipeLineCache()
     wipe(lineResultCache)
+    wipe(lineSchoolCache)
     wipe(cacheKeys)
     cacheCursor = 0
 end
 
-local function CacheStore(text, result)
+local function CacheStore(text, result, school)
     if lineResultCache[text] == nil then
         cacheCursor = cacheCursor + 1
         if cacheCursor > LINE_CACHE_MAX then cacheCursor = 1 end
         local old = cacheKeys[cacheCursor]
-        if old ~= nil then lineResultCache[old] = nil end
+        if old ~= nil then
+            lineResultCache[old] = nil
+            lineSchoolCache[old] = nil
+        end
         cacheKeys[cacheCursor] = text
     end
     lineResultCache[text] = result
+    lineSchoolCache[text] = school
 end
 
 local function RefreshConfig()
@@ -153,6 +158,7 @@ local function RefreshConfig()
     cfgBorders      = cfg.borders
     cfgClassColor   = cfg.classcolor
     cfgElementColor = cfg.elementcolor
+    cfgDamageColor  = cfg.damagecolor
     WipeLineCache()
 end
 
@@ -174,6 +180,8 @@ local ELEMENT_DEFAULT = {
 -- Colored text for each element word ("Fire" and "fire"). Elements switched
 -- off on the Advanced panel have no entry.
 local WRAP = {}
+local ELEMENT_COLOR = {}
+local DAMAGE_CODE   = {}   -- "|cAARRGGBB" per damage school
 
 -- A title-case element followed by one of these is colored together with it
 -- ("Fire Resistance"). Each entry also holds that colored phrase per element.
@@ -266,18 +274,63 @@ local function FindProtected(text)
     return np
 end
 
+-- Colors damage numbers only, using their explicit school or the last school
+-- found in the description. Damage per second is not a damage amount.
+local function ColorDamageNumbers(text, school)
+    if not strfind(text, "%d") then return text, school end
+    local np = ScanEscapes(text)
+    local nout, copied, pos = 0, 1, 1
+    while true do
+        local s, e = strfind(text, "%d+", pos)
+        if not s then break end
+        local _, last, second = strfind(text, "^ to ()%d+", e + 1)
+        if not last then _, last, second = strfind(text, "^ ?%- ?()%d+", e + 1) end
+        last = last or e
+        local _, _, word = strfind(text, "^ (%a+) [Dd]amage", last + 1)
+        local code = word and DAMAGE_CODE[word]
+        if code then school = word end
+        if not code and school and strfind(text, "^ [Dd]amage", last + 1)
+        and not strfind(text, "^ [Dd]amage [Pp]er [Ss]econd", last + 1) then
+            code = DAMAGE_CODE[school]
+        end
+        if code and not IsProtected(np, s, last) then
+            nout = nout + 1; outBuf[nout] = strsub(text, copied, s - 1)
+            nout = nout + 1; outBuf[nout] = code
+            nout = nout + 1; outBuf[nout] = strsub(text, s, e)
+            nout = nout + 1; outBuf[nout] = "|r"
+            if second then
+                nout = nout + 1; outBuf[nout] = strsub(text, e + 1, second - 1)
+                nout = nout + 1; outBuf[nout] = code
+                nout = nout + 1; outBuf[nout] = strsub(text, second, last)
+                nout = nout + 1; outBuf[nout] = "|r"
+            end
+            copied = last + 1
+        end
+        pos = last + 1
+    end
+    if nout == 0 then return text, school end
+    nout = nout + 1; outBuf[nout] = strsub(text, copied)
+    return tconcat(outBuf, "", 1, nout), school
+end
+
 -- Colors the damage and resistance types in one line of text. Inserted color
 -- codes are never searched again, so colors are never nested.
-local function ProcessDamageLine(text)
-    if not cfgElementColor then return text end
-    local cached = lineResultCache[text]
-    if cached ~= nil then return cached end
+local function ProcessDamageLine(text, school)
+    if not cfgElementColor and not cfgDamageColor then return text, school end
+    local key = school and ("\1" .. school .. "\1" .. text) or text
+    local cached = lineResultCache[key]
+    if cached ~= nil then return cached, lineSchoolCache[key] end
 
     -- Flavor text ("Keep away from fire.") is never colored.
-    local np = strsub(text, 1, 1) ~= "\"" and FindProtected(text)
+    if strsub(text, 1, 1) == "\"" then
+        CacheStore(key, text, school)
+        return text, school
+    end
+    if cfgDamageColor then text, school = ColorDamageNumbers(text, school) end
+    local np = cfgElementColor and FindProtected(text)
     if not np then
-        CacheStore(text, text)
-        return text
+        CacheStore(key, text, school)
+        return text, school
     end
 
     -- A word is a whole run of letters, so "Firestone" is not "Fire".
@@ -315,8 +368,8 @@ local function ProcessDamageLine(text)
         nout = nout + 1; outBuf[nout] = strsub(text, copied)
         newText = tconcat(outBuf, "", 1, nout)
     end
-    CacheStore(text, newText)
-    return newText
+    CacheStore(key, newText, school)
+    return newText, school
 end
 
 -- Class-name coloring
@@ -337,7 +390,6 @@ local CLASSES_PREFIX = FormatPrefix(ITEM_CLASSES_ALLOWED, "Classes:")
 -- class-color addons are followed.
 local CLASS_TOKENS   = {}
 local CLASS_NAMES    = {}
-local CLASS_PATTERNS = {}
 local CLASS_REPL     = {}   -- colored replacement, rebuilt when the color changes
 local CLASS_R, CLASS_G, CLASS_B = {}, {}, {}
 local CLASS_ON       = {}   -- Advanced panel: class is colored
@@ -348,7 +400,6 @@ for token, localized in pairs(FillLocalizedClassList({})) do
         numClasses = numClasses + 1
         CLASS_TOKENS[numClasses]   = token
         CLASS_NAMES[numClasses]    = localized
-        CLASS_PATTERNS[numClasses] = strgsub(localized, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
         CLASS_ON[numClasses]       = true
         CLASS_OVERRIDE[numClasses] = false
     end
@@ -358,7 +409,7 @@ local function ClassReplacement(i, color)
     local r, g, b = color.r, color.g, color.b
     if CLASS_REPL[i] == nil or CLASS_R[i] ~= r or CLASS_G[i] ~= g or CLASS_B[i] ~= b then
         CLASS_R[i], CLASS_G[i], CLASS_B[i] = r, g, b
-        CLASS_REPL[i] = strgsub(WrapTextInColor(CLASS_NAMES[i], color), "%%", "%%%%")
+        CLASS_REPL[i] = WrapTextInColor(CLASS_NAMES[i], color)
     end
     return CLASS_REPL[i]
 end
@@ -370,7 +421,7 @@ local function ColorClassNames(text)
         if CLASS_ON[i] and strfind(text, CLASS_NAMES[i], 1, true) then
             local color = CLASS_OVERRIDE[i] or C_ClassColor.GetClassColor(CLASS_TOKENS[i])
             if color then
-                text = strgsub(text, CLASS_PATTERNS[i], ClassReplacement(i, color))
+                text = strreplace(text, CLASS_NAMES[i], ClassReplacement(i, color))
                 modified = true
             end
         end
@@ -426,7 +477,7 @@ local EQUIPMENT_SETS_PREFIX     = FormatPrefix(EQUIPMENT_SETS, "Equipment Sets:"
 local EQUIPMENT_SETS_PREFIX_LEN = strlen(EQUIPMENT_SETS_PREFIX)
 
 local function ColorTooltipLines(tooltip, skipElement)
-    if not cfgElementColor and not cfgClassColor then return end
+    if not cfgElementColor and not cfgClassColor and not cfgDamageColor then return end
 
     local numLines = TooltipNumLines(tooltip)
     if type(numLines) ~= "number" or numLines == 0 then return end
@@ -435,7 +486,7 @@ local function ColorTooltipLines(tooltip, skipElement)
     if not cache then
         local name = tooltip:GetName()
         if not name then return end
-        cache = { left = {}, right = {}, max = 0, lp = name .. "TextLeft", rp = name .. "TextRight" }
+        cache = { left = {}, right = {}, schoolIn = {}, schoolOut = {}, max = 0, lp = name .. "TextLeft", rp = name .. "TextRight" }
         lineCache[tooltip] = cache
     end
 
@@ -455,8 +506,15 @@ local function ColorTooltipLines(tooltip, skipElement)
 
     local left  = cache.left
     local right = cache.right
-    -- Lines of a skipped item prove nothing about other items.
-    local useSeen = not skipElement
+    local school
+    if cfgDamageColor and tooltip:HasSpell() then
+        local _, _, spellID = tooltip:GetSpell()
+        local _, name = GetSpellSchool(spellID or 0)
+        if name and DAMAGE_CODE[name] then school = name end
+    end
+
+    -- Lines of a skipped item or of a spell prove nothing about other ones.
+    local useSeen = not skipElement and not school
 
     local lastLine = numLines
     if cache.max < lastLine then lastLine = cache.max end
@@ -474,36 +532,46 @@ local function ColorTooltipLines(tooltip, skipElement)
     end
 
     local classLineDone = not cfgClassColor
+    local schoolIn, schoolOut = cache.schoolIn, cache.schoolOut
     for i = 2, lastLine do
         local lineL = left[i]
         local isSetLine = false
         local text = lineL:GetText()
-        if text and text ~= lastSetText[lineL] and not (useSeen and text == seenText[lineL]) then
+        local sameSchool = schoolIn[i] == school
+        if text and ((text ~= lastSetText[lineL] and not (useSeen and text == seenText[lineL])) or not sameSchool) then
             isSetLine = strsub(text, 1, EQUIPMENT_SETS_PREFIX_LEN) == EQUIPMENT_SETS_PREFIX
+            schoolIn[i], schoolOut[i] = school, school
             if not isSetLine then
-                local newText = skipElement and text or ProcessDamageLine(text)
+                local original = text == lastSetText[lineL] and origText[lineL] or text
+                local newText, nextSchool = text, school
+                if not skipElement then
+                    newText, nextSchool = ProcessDamageLine(original, school)
+                    school, schoolOut[i] = nextSchool, nextSchool
+                end
                 if not classLineDone and strfind(newText, CLASSES_PREFIX, 1, true) then
                     local newText2, classModified = ProcessClassLine(newText)
                     if classModified then
                         classLineDone = true
-                        SetLineText(lineL, newText2, text)
+                        SetLineText(lineL, newText2, original)
                     elseif newText ~= text then
-                        SetLineText(lineL, newText, text)
+                        SetLineText(lineL, newText, original)
                     end
                 elseif newText ~= text then
-                    SetLineText(lineL, newText, text)
+                    SetLineText(lineL, newText, original)
                 elseif useSeen then
                     seenText[lineL] = text
                 end
             end
+        elseif text and not skipElement then
+            school = schoolOut[i]
         end
         -- Right-hand text only gets element coloring.
-        if not skipElement and not isSetLine and cfgElementColor then
+        if not skipElement and not isSetLine and (cfgElementColor or cfgDamageColor) then
             local lineR = right[i]
             if lineR then
                 local textR = lineR:GetText()
-                if textR and textR ~= lastSetText[lineR] and textR ~= seenText[lineR] then
-                    local newText = ProcessDamageLine(textR)
+                if textR and textR ~= lastSetText[lineR] and not (useSeen and textR == seenText[lineR]) then
+                    local newText = ProcessDamageLine(textR, school)
                     if newText ~= textR then
                         SetLineText(lineR, newText, textR)
                     else
@@ -740,7 +808,7 @@ colorFrame:SetScript("OnUpdate", function()
 end)
 
 local function ProcessTooltipLines(tooltip, skipElement)
-    if not cfgElementColor and not cfgClassColor then return end
+    if not cfgElementColor and not cfgClassColor and not cfgDamageColor then return end
     if IsReadBackTooltip(tooltip) then
         colorQueue[tooltip] = skipElement or false
         colorFrame:Show()
@@ -756,9 +824,10 @@ end
 --   adv.rarity.off[quality]  / adv.rarity.color[quality]
 --   adv.class.off[token]     / adv.class.color[token]     ("WARRIOR")
 --   adv.element.off[name]    / adv.element.color[name]    ("Fire")
+--   adv.damage.off[name]     / adv.damage.color[name]     ("Fire")
 -- off[key] = true means not colored; color[key] = { r, g, b } (0 to 1).
 
-local ADV_KINDS = { "rarity", "class", "element" }
+local ADV_KINDS = { "rarity", "class", "element", "damage" }
 
 local function IsColorTable(c)
     if type(c) ~= "table" then return false end
@@ -824,23 +893,32 @@ local function RefreshAdvanced()
     end
 
     local element = adv.element
+    local damage  = adv.damage
     numSearch = 0
     for n = 1, table.getn(ELEMENTS) do
         local name  = ELEMENTS[n]
         local lower = strlower(name)
         local color = (on and element.color[name]) or ELEMENT_DEFAULT[name]
+        local damageColor = (on and damage.color[name]) or ELEMENT_DEFAULT[name]
         for k = 1, table.getn(SUFFIXES) do
             local sfx = SUFFIXES[k]
             sfx[name] = WrapTextInColor(name .. sfx.text, color)
         end
         if on and element.off[name] then
             WRAP[name], WRAP[lower] = nil, nil
+            ELEMENT_COLOR[name] = nil
         else
             WRAP[name]  = WrapTextInColor(name, color)
+            ELEMENT_COLOR[name] = color
             WRAP[lower] = WrapTextInColor(lower, color)
             SEARCH[numSearch + 1] = name
             SEARCH[numSearch + 2] = lower
             numSearch = numSearch + 2
+        end
+        if on and damage.off[name] then
+            DAMAGE_CODE[name]  = nil
+        else
+            DAMAGE_CODE[name]  = "|c" .. GenerateTextColorCode(damageColor)
         end
     end
 
@@ -927,7 +1005,7 @@ end
 -- this starts the wait, as GetItem returns nothing until it loads.
 local function OnSetHyperlink(self, link)
     if type(link) ~= "string" or not strfind(link, "item:", 1, true) then return end
-    local id = C_Item.GetItemInfoInstant(link)
+    local id = GetItemIDForItemInfo(link)
     lastLinkID[self] = id
     if id and cfgBorders and IsShownToPlayer(self) then
         ColorFromItemID(self, id)
@@ -938,15 +1016,15 @@ local function HookTooltip(tooltip)
     if not tooltip or hookedTooltips[tooltip] or unsupportedTooltips[tooltip] then return end
     if not tooltip.GetItem or not tooltip.HookScript then return end
 
-    if not pcall(tooltip.HookScript, tooltip, "OnTooltipSetItem", OnSetItem, POSTCALL) then
+    if not pcall(tooltip.HookScript, tooltip, "OnTooltipSetItem", OnSetItem) then
         unsupportedTooltips[tooltip] = true
         return
     end
     hookedTooltips[tooltip] = true
 
-    tooltip:HookScript("OnTooltipSetSpell", OnSetSpell, POSTCALL)
-    tooltip:HookScript("OnTooltipCleared",  OnCleared,  POSTCALL)
-    tooltip:HookScript("OnHide",            OnHidden,   POSTCALL)
+    tooltip:HookScript("OnTooltipSetSpell", OnSetSpell)
+    tooltip:HookScript("OnTooltipCleared",  OnCleared)
+    tooltip:HookScript("OnHide",            OnHidden)
 
     if type(tooltip.SetHyperlink) == "function" then
         hooksecurefunc(tooltip, "SetHyperlink", OnSetHyperlink)
@@ -1049,7 +1127,7 @@ local function ATSWCreatedItemID(owner)
     if type(owner) ~= "table" then return nil end
     local link = owner.Link
     if type(link) == "string" and strfind(link, "item:", 1, true) then
-        local id = C_Item.GetItemInfoInstant(link)
+        local id = GetItemIDForItemInfo(link)
         if id then return id end
     end
     local index = owner.Position
@@ -1166,7 +1244,7 @@ end
 -- Trainer and craft windows (load on demand) write the selected spell's
 -- description straight into a font string.
 local function RecolorFontString(fs)
-    if not cfgElementColor or not fs then return end
+    if (not cfgElementColor and not cfgDamageColor) or not fs then return end
     local text = fs:GetText()
     if not text or text == lastSetText[fs] then return end
     local newText = ProcessDamageLine(text)
@@ -1254,6 +1332,11 @@ local OPTIONS = {
         label   = "Element types",
         tooltip = "Color damage and resistance types in item and spell tooltips, trainer and craft descriptions, and character and pet resistances.",
     },
+    {
+        key     = "damagecolor",
+        label   = "Damage numbers",
+        tooltip = "Color damage numbers in item and spell tooltips, and trainer and craft descriptions, by their damage school.",
+    },
 }
 
 -- Puts back the text Chromatic replaced wherever it still shows, then colors
@@ -1327,623 +1410,425 @@ local function ApplyAdvancedSoon()
     advApplyFrame:Show()
 end
 
-if InterfaceOptions_AddCategory then
-    local panel = origCreateFrame("Frame", "ChromaticOptionsPanel")
-    panel.name = "Chromatic"
+local ADV_COLUMNS = 4
+local ADV_ROW_HEIGHT = 26
+local ADV_ROW_GAP = 4
+local ADV_HEADER_HEIGHT = 36
+local ADV_COLUMN_GAP = 16
+local ADV_ROW_PITCH = ADV_ROW_HEIGHT + ADV_ROW_GAP
 
-    local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -16)
-    title:SetJustifyH("LEFT")
-    title:SetText("Chromatic")
+-- Height of a grid with n items; the last row needs no gap below it.
+local function AdvGridHeight(n)
+    return math.ceil(n / ADV_COLUMNS) * ADV_ROW_PITCH - ADV_ROW_GAP
+end
 
-    local subtitle = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
-    subtitle:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
-    subtitle:SetJustifyH("LEFT")
-    subtitle:SetText("Color codes rarity borders, class names and element types.")
+local function RegisterOptions()
+    local mainCategory = Settings.RegisterVerticalLayoutCategory("Chromatic")
+    Settings.RegisterAddOnCategory(mainCategory)
 
-    local header = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    header:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -24)
-    header:SetJustifyH("LEFT")
-    header:SetText("Options")
-
-    local function OnCheckClick()
-        if not ChromaticConfig then return end
-        local checked = this:GetChecked() and true or false
-        if checked then
-            PlaySound("igMainMenuOptionCheckBoxOn")
-        else
-            PlaySound("igMainMenuOptionCheckBoxOff")
+    local function AddMainOption(opt)
+        local key = opt.key
+        local function GetValue()
+            return ChromaticConfig[key] and true or false
         end
-        local values = {}
-        for i = 1, table.getn(OPTIONS) do
-            local key = OPTIONS[i].key
-            values[key] = ChromaticConfig[key]
+        local function SetValue(value)
+            local values = {}
+            for i = 1, table.getn(OPTIONS) do
+                local optionKey = OPTIONS[i].key
+                values[optionKey] = ChromaticConfig[optionKey]
+            end
+            values[key] = value
+            ApplySettings(values)
+            EventRegistry:TriggerEvent("SETTINGS_HEADER_TEXT_UPDATE")
         end
-        values[this.optionKey] = checked
-        ApplySettings(values)
+        local setting = Settings.RegisterProxySetting(mainCategory,
+            "CHROMATIC_" .. strupper(key), Settings.VarType.Boolean,
+            opt.label, DEFAULTS[key], GetValue, SetValue)
+        Settings.CreateCheckbox(mainCategory, setting, opt.tooltip)
     end
 
-    local function OnCheckEnter()
-        GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
-        GameTooltip:SetText(this.tooltipText, nil, nil, nil, nil, 1)
-    end
-
-    local function OnCheckLeave()
-        GameTooltip:Hide()
-    end
-
-    local anchor, anchorX, anchorY = header, -2, -6
     for i = 1, table.getn(OPTIONS) do
-        local opt = OPTIONS[i]
-        local check = origCreateFrame("CheckButton", "ChromaticOptionsCheck" .. i, panel, "OptionsCheckButtonTemplate")
-        check:SetWidth(26)
-        check:SetHeight(26)
-        check:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", anchorX, anchorY)
-        check.optionKey   = opt.key
-        check.tooltipText = opt.tooltip
-
-        local label = getglobal(check:GetName() .. "Text")
-        label:SetFontObject(GameFontHighlight)
-        label:ClearAllPoints()
-        label:SetPoint("LEFT", check, "RIGHT", 0, 1)
-        label:SetText(opt.label)
-        check:SetHitRectInsets(0, -label:GetStringWidth(), 0, 0)
-
-        check:SetScript("OnClick", OnCheckClick)
-        check:SetScript("OnEnter", OnCheckEnter)
-        check:SetScript("OnLeave", OnCheckLeave)
-
-        opt.check = check
-        anchor, anchorX, anchorY = check, 0, -2
+        AddMainOption(OPTIONS[i])
     end
 
-    panel.refresh = function()
-        if not ChromaticConfig then return end
-        for i = 1, table.getn(OPTIONS) do
-            local opt = OPTIONS[i]
-            opt.check:SetChecked(ChromaticConfig[opt.key] and 1 or nil)
+    local advancedCategory, advancedLayout = Settings.RegisterVerticalLayoutSubcategory(mainCategory, "Advanced")
+    Settings.RegisterAddOnCategory(advancedCategory)
+
+    local QUALITY_FALLBACK_NAMES = {
+        [0] = "Poor", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Artifact",
+    }
+
+    local sections = {
+        { kind = "rarity",  title = "Rarity borders", option = "borders",      items = {} },
+        { kind = "class",   title = "Class names",    option = "classcolor",   items = {} },
+        { kind = "element", title = "Element types",  option = "elementcolor", items = {} },
+        { kind = "damage",  title = "Damage numbers", option = "damagecolor",  items = {} },
+    }
+
+    for q = MIN_QUALITY, MAX_QUALITY do
+        local i = q * 3
+        local name = getglobal("ITEM_QUALITY" .. q .. "_DESC")
+        if type(name) ~= "string" or name == "" then
+            name = QUALITY_FALLBACK_NAMES[q] or ("Quality " .. q)
+        end
+        table.insert(sections[1].items, {
+            key = q,
+            label = name,
+            tooltip = "Color the tooltip border of " .. name .. " items.",
+            default = function() return QC[i] or 1, QC[i+1] or 1, QC[i+2] or 1 end,
+        })
+    end
+
+    local classOrder = {}
+    for i = 1, numClasses do classOrder[i] = i end
+    table.sort(classOrder, function(a, b) return CLASS_NAMES[a] < CLASS_NAMES[b] end)
+    for k = 1, numClasses do
+        local i = classOrder[k]
+        local token = CLASS_TOKENS[i]
+        table.insert(sections[2].items, {
+            key = token,
+            label = CLASS_NAMES[i],
+            tooltip = "Color " .. CLASS_NAMES[i] .. " on the Classes line of item tooltips.",
+            default = function()
+                local c = C_ClassColor.GetClassColor(token)
+                if c then return c.r, c.g, c.b end
+                return 1, 1, 1
+            end,
+        })
+    end
+
+    for n = 1, table.getn(ELEMENTS) do
+        local name = ELEMENTS[n]
+        local c = ELEMENT_DEFAULT[name]
+        table.insert(sections[3].items, {
+            key = name,
+            label = name,
+            tooltip = "Color " .. name .. " in item and spell tooltips, trainer and craft descriptions, and character and pet resistances.",
+            default = function() return c.r, c.g, c.b end,
+        })
+        table.insert(sections[4].items, {
+            key = name,
+            label = name,
+            tooltip = "Color " .. name .. " damage numbers in item and spell tooltips, and trainer and craft descriptions.",
+            default = function() return c.r, c.g, c.b end,
+        })
+    end
+
+    local function IsAdvancedEnabled()
+        return ChromaticConfig and ChromaticConfig.advanced and true or false
+    end
+
+    local function ItemStore(item)
+        return ChromaticConfig.adv[item.kind]
+    end
+
+    local function ItemColor(item)
+        local c = ItemStore(item).color[item.key]
+        if c then return c.r, c.g, c.b, true end
+        local r, g, b = item.default()
+        return r, g, b, false
+    end
+
+    local function UpdateSwatch(item)
+        if item.control then
+            local r, g, b = ItemColor(item)
+            item.control.ColorSwatch:SetColorRGB(r, g, b)
         end
     end
 
-    panel.okay   = function() end
-    panel.cancel = function() end
-
-    panel.default = function()
-        if not ChromaticConfig then return end
-        ApplySettings(DEFAULTS)
-        panel.refresh()
+    local function SetItemColor(item, r, g, b)
+        local colors = ItemStore(item).color
+        if r then
+            local c = colors[item.key]
+            if type(c) ~= "table" then
+                c = {}
+                colors[item.key] = c
+            end
+            c.r, c.g, c.b = r, g, b
+        else
+            colors[item.key] = nil
+        end
+        UpdateSwatch(item)
+        ApplyAdvancedSoon()
     end
 
-    InterfaceOptions_AddCategory(panel)
+    local pickerItem, pickerFunc
 
-    -- Built in its own function: its locals would pass Lua's limit of 200
-    -- locals in the file's main function.
-    local function CreateAdvancedPanel()
-        -- Advanced panel, listed under Chromatic: switch single rarities,
-        -- classes and elements off or give them colors of their own. With
-        -- "Enable advanced options" off, the choices are kept but not used.
-        -- Rows sit in three columns that follow the page width.
+    local function PickerIsOurs()
+        return pickerFunc ~= nil and ColorPickerFrame ~= nil
+            and ColorPickerFrame:IsShown() and ColorPickerFrame.func == pickerFunc
+    end
 
-        local ADV_COLUMNS     = 3
-        local ADV_CHECK_SIZE  = 26
-        local ADV_ROW_H       = 28
-        local ADV_SWATCH      = 16
-        local ADV_COL_GAP     = 24   -- least room from a swatch to the next column's check
-        local ADV_LABEL_GAP   = 8    -- name to its swatch
-        local ADV_SECTION_GAP = 14   -- last row to the next header
-        local ADV_FALLBACK_WIDTH = 395
+    local function ClosePicker()
+        if PickerIsOurs() then ColorPickerFrame:Hide() end
+        pickerItem, pickerFunc = nil, nil
+    end
 
-        local QUALITY_FALLBACK_NAMES = {
-            [0] = "Poor", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Artifact",
-        }
+    local function OpenPicker(item)
+        local cpf = ColorPickerFrame
+        if not cpf then return end
+        ClosePicker()
 
-        local ADV_SECTIONS = {
-            { kind = "rarity",  title = "Rarity borders", option = "borders",      items = {} },
-            { kind = "class",   title = "Class names",    option = "classcolor",   items = {} },
-            { kind = "element", title = "Element types",  option = "elementcolor", items = {} },
-        }
+        local old = ItemStore(item).color[item.key]
+        local oldR, oldG, oldB
+        if old then oldR, oldG, oldB = old.r, old.g, old.b end
+        local r, g, b = ItemColor(item)
+        local initializing = true
 
-        do
-            local items = ADV_SECTIONS[1].items
-            for q = MIN_QUALITY, MAX_QUALITY do
-                local quality = q
-                local i = quality * 3
-                local name = getglobal("ITEM_QUALITY" .. quality .. "_DESC")
-                if type(name) ~= "string" or name == "" then
-                    name = QUALITY_FALLBACK_NAMES[quality] or ("Quality " .. quality)
-                end
-                table.insert(items, {
-                    key     = quality,
-                    label   = name,
-                    tooltip = "Color the tooltip border of " .. name .. " items.",
-                    default = function() return QC[i] or 1, QC[i+1] or 1, QC[i+2] or 1 end,
-                })
+        pickerItem = item
+        pickerFunc = function()
+            if not initializing then SetItemColor(item, cpf:GetColorRGB()) end
+        end
+        cpf:SetupColorPickerAndShow({
+            r = r, g = g, b = b,
+            swatchFunc = pickerFunc,
+            cancelFunc = function() SetItemColor(item, oldR, oldG, oldB) end,
+        })
+        initializing = false
+    end
+
+    local function OnSwatchClick()
+        local item = this.item
+        if not item or not IsAdvancedEnabled() then return end
+        if arg1 == "RightButton" then
+            if ItemStore(item).color[item.key] then
+                if pickerItem == item then ClosePicker() end
+                PlaySound("igMainMenuOptionCheckBoxOff")
+                SetItemColor(item, nil)
             end
+        else
+            PlaySound("igMainMenuOptionCheckBoxOn")
+            OpenPicker(item)
         end
+    end
 
-        do
-            local items = ADV_SECTIONS[2].items
-            local order = {}
-            for i = 1, numClasses do order[i] = i end
-            table.sort(order, function(a, b) return CLASS_NAMES[a] < CLASS_NAMES[b] end)
-            for k = 1, numClasses do
-                local i = order[k]
-                local token = CLASS_TOKENS[i]
-                table.insert(items, {
-                    key     = token,
-                    label   = CLASS_NAMES[i],
-                    tooltip = "Color " .. CLASS_NAMES[i] .. " on the Classes line of item tooltips.",
-                    default = function()
-                        local c = C_ClassColor.GetClassColor(token)
-                        if c then return c.r, c.g, c.b end
-                        return 1, 1, 1
-                    end,
-                })
-            end
+    local function GetMasterValue()
+        return IsAdvancedEnabled()
+    end
+    local function SetMasterValue(value)
+        ChromaticConfig.advanced = value
+        if not value then ClosePicker() end
+        ApplyAdvancedSoon()
+    end
+    local masterSetting = Settings.RegisterProxySetting(advancedCategory,
+        "CHROMATIC_ADVANCED_ENABLED", Settings.VarType.Boolean,
+        "Enable advanced options", false, GetMasterValue, SetMasterValue)
+    local masterInitializer = Settings.CreateCheckbox(advancedCategory, masterSetting,
+        "Use the choices on this page. When off, every rarity, class name, element type and damage number uses its default color.")
+
+    local function AddAdvancedItem(section, item, settings)
+        item.kind = section.kind
+        local function GetValue()
+            return not ItemStore(item).off[item.key]
         end
-
-        do
-            local items = ADV_SECTIONS[3].items
-            for n = 1, table.getn(ELEMENTS) do
-                local name = ELEMENTS[n]
-                local c = ELEMENT_DEFAULT[name]
-                table.insert(items, {
-                    key     = name,
-                    label   = name,
-                    tooltip = "Color " .. name .. " in item and spell tooltips, trainer and craft descriptions, and character and pet resistances.",
-                    default = function() return c.r, c.g, c.b end,
-                })
-            end
-        end
-
-        local adv = origCreateFrame("Frame", "ChromaticAdvancedOptionsPanel")
-        adv.name   = "Advanced"
-        adv.parent = panel.name
-
-        local advTitle = adv:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-        advTitle:SetPoint("TOPLEFT", adv, "TOPLEFT", 16, -16)
-        advTitle:SetJustifyH("LEFT")
-        advTitle:SetText("Advanced")
-
-        local advSubtitle = adv:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-        advSubtitle:SetPoint("TOPLEFT", advTitle, "BOTTOMLEFT", 0, -8)
-        advSubtitle:SetPoint("RIGHT", adv, "RIGHT", -16, 0)
-        advSubtitle:SetJustifyH("LEFT")
-        advSubtitle:SetText("Choose what Chromatic colors, and the colors it uses.")
-
-        local function AdvStore(kind)
-            return ChromaticConfig.adv[kind]
-        end
-
-        -- A row's own color, or its normal one.
-        local function RowColor(row)
-            local c = AdvStore(row.kind).color[row.key]
-            if c then return c.r, c.g, c.b, true end
-            local r, g, b = row.default()
-            return r, g, b, false
-        end
-
-        local function UpdateSwatch(row)
-            local r, g, b = RowColor(row)
-            row.swatch.color:SetVertexColor(r, g, b)
-        end
-
-        -- Sets a row's own color; r == nil clears it.
-        local function SetRowColor(row, r, g, b)
-            local store = AdvStore(row.kind).color
-            if r then
-                local c = store[row.key]
-                if type(c) ~= "table" then
-                    c = {}
-                    store[row.key] = c
-                end
-                c.r, c.g, c.b = r, g, b
-            else
-                store[row.key] = nil
-            end
-            UpdateSwatch(row)
+        local function SetValue(value)
+            ItemStore(item).off[item.key] = (not value) or nil
             ApplyAdvancedSoon()
         end
+        local setting = Settings.RegisterProxySetting(advancedCategory,
+            "CHROMATIC_ADVANCED_" .. strupper(section.kind) .. "_" .. strupper(tostring(item.key)),
+            Settings.VarType.Boolean, item.label, true, GetValue, SetValue)
+        table.insert(settings, setting)
 
-        -- Color Picker: raised above the options window while open for
-        -- Chromatic, and put back to its own strata when it closes.
-        local STRATA_RANK = {
-            BACKGROUND = 1, LOW = 2, MEDIUM = 3, HIGH = 4, DIALOG = 5,
-            FULLSCREEN = 6, FULLSCREEN_DIALOG = 7, TOOLTIP = 8,
-        }
-        local pickerFunc, pickerRow, pickerSavedStrata
-
-        local function PickerIsOurs()
-            return pickerFunc ~= nil and ColorPickerFrame ~= nil
-                and ColorPickerFrame:IsShown() and ColorPickerFrame.func == pickerFunc
+        local function InitialColor()
+            local r, g, b = ItemColor(item)
+            return CreateColor(r, g, b)
         end
+        item.initializer = CreateSettingsCheckboxWithColorSwatchInitializer(
+            setting, item.tooltip, OnSwatchClick, false, false, InitialColor,
+            item.label .. " color", "Click to choose a color. Right-click to restore the default color.")
+        item.initializer:SetParentInitializer(masterInitializer, IsAdvancedEnabled)
+    end
 
-        local function ClosePicker()
-            if PickerIsOurs() then ColorPickerFrame:Hide() end
-            pickerRow = nil
+    -- Swatches line up just past the widest name on the page.
+    local swatchOffset
+    local function SwatchOffset(control)
+        if swatchOffset then return swatchOffset end
+        local fs = control:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+        local widest = 0
+        for i = 1, table.getn(sections) do
+            local items = sections[i].items
+            for j = 1, table.getn(items) do
+                fs:SetText(items[j].label)
+                local w = fs:GetStringWidth()
+                if w > widest then widest = w end
+            end
         end
+        fs:Hide()
+        swatchOffset = control.Checkbox:GetWidth() + 4 + math.ceil(widest) + 10
+        return swatchOffset
+    end
 
-        if ColorPickerFrame and ColorPickerFrame.HookScript then
-            ColorPickerFrame:HookScript("OnHide", function()
-                if pickerSavedStrata then
-                    ColorPickerFrame:SetFrameStrata(pickerSavedStrata)
-                    pickerSavedStrata = nil
-                end
+    -- The row and its color square each show a tooltip; only one of them is up at a time.
+    local function HideRowTooltip(row)
+        if SettingsTooltip and SettingsTooltip:GetOwner() == row then
+            SettingsTooltip:Hide()
+        end
+    end
+
+    local function ShowRowTooltip(control)
+        local row = control.Tooltip
+        local show = row:GetScript("OnEnter")
+        if show then show(row) end
+    end
+
+    local function BindTooltips(control)
+        local row, swatch = control.Tooltip, control.ColorSwatch
+        if not row.chromaticBound then
+            row.chromaticBound = true
+            local showRow = row:GetScript("OnEnter")
+            row:SetScript("OnEnter", function()
+                if showRow then showRow(row) end
+                if swatch:IsMouseOver() then HideRowTooltip(row) end
             end)
         end
-
-        local function OpenPicker(row)
-            local cpf = ColorPickerFrame
-            if not cpf then return end
-            if cpf:IsShown() then cpf:Hide() end
-
-            local old = AdvStore(row.kind).color[row.key]
-            local oldR, oldG, oldB
-            if old then oldR, oldG, oldB = old.r, old.g, old.b end
-            local r, g, b = RowColor(row)
-
-            -- Cleared first: SetColorRGB calls func, which may still belong to
-            -- whoever used the picker last.
-            cpf.func, cpf.cancelFunc, cpf.opacityFunc = nil, nil, nil
-            cpf.hasOpacity = nil
-            cpf.previousValues = { r = r, g = g, b = b }
-            cpf:SetColorRGB(r, g, b)
-
-            pickerRow = row
-            pickerFunc = function()
-                local nr, ng, nb = cpf:GetColorRGB()
-                SetRowColor(row, nr, ng, nb)
-            end
-            cpf.func = pickerFunc
-            cpf.cancelFunc = function()
-                SetRowColor(row, oldR, oldG, oldB)   -- nil goes back to the normal color
-            end
-
-            local optionsFrame = getglobal("InterfaceOptionsFrame")
-            local rank = optionsFrame and STRATA_RANK[optionsFrame:GetFrameStrata()] or STRATA_RANK.DIALOG
-            if not pickerSavedStrata then pickerSavedStrata = cpf:GetFrameStrata() end
-            cpf:SetFrameStrata(rank < STRATA_RANK.FULLSCREEN_DIALOG and "FULLSCREEN_DIALOG" or "TOOLTIP")
-            cpf:Show()
-            if cpf.Raise then cpf:Raise() end
-        end
-
-        local advMaster
-
-        local function OnAdvTooltipLeave()
-            GameTooltip:Hide()
-        end
-
-        local function OnAdvCheckEnter()
-            GameTooltip:SetOwner(this, "ANCHOR_RIGHT")
-            GameTooltip:SetText(this.tooltipText, nil, nil, nil, nil, 1)
-        end
-
-        local function OnRowCheckClick()
-            local row = this.row
-            local checked = this:GetChecked() and true or false
-            if checked then
-                PlaySound("igMainMenuOptionCheckBoxOn")
-            else
-                PlaySound("igMainMenuOptionCheckBoxOff")
-            end
-            AdvStore(row.kind).off[row.key] = (not checked) or nil
-            ApplyAdvanced()
-        end
-
-        local function ShowSwatchTooltip(swatch)
-            local row = swatch.row
-            local _, _, _, custom = RowColor(row)
-            GameTooltip:SetOwner(swatch, "ANCHOR_RIGHT")
-            GameTooltip:SetText(row.label)
-            if custom then
-                GameTooltip:AddLine("Custom color.", 1, 1, 1)
-            else
-                GameTooltip:AddLine("Default color.", 1, 1, 1)
-            end
-            GameTooltip:AddLine("Click to choose a color.", NORMAL_FONT_COLOR.r, NORMAL_FONT_COLOR.g, NORMAL_FONT_COLOR.b)
-            if custom then
-                GameTooltip:AddLine("Right-click to restore the default color.", NORMAL_FONT_COLOR.r, NORMAL_FONT_COLOR.g, NORMAL_FONT_COLOR.b)
-            end
-            GameTooltip:Show()
-        end
-
-        local function OnSwatchEnter()
-            this.border:SetVertexColor(NORMAL_FONT_COLOR.r, NORMAL_FONT_COLOR.g, NORMAL_FONT_COLOR.b)
-            ShowSwatchTooltip(this)
-        end
-
-        local function OnSwatchLeave()
-            this.border:SetVertexColor(HIGHLIGHT_FONT_COLOR.r, HIGHLIGHT_FONT_COLOR.g, HIGHLIGHT_FONT_COLOR.b)
-            GameTooltip:Hide()
-        end
-
-        local function OnSwatchClick()
-            if not ChromaticConfig or not ChromaticConfig.advanced then return end
-            local row = this.row
-            if arg1 == "RightButton" then
-                if AdvStore(row.kind).color[row.key] then
-                    if pickerRow == row then ClosePicker() end
-                    PlaySound("igMainMenuOptionCheckBoxOff")
-                    SetRowColor(row, nil)
-                end
-            else
-                PlaySound("igMainMenuOptionCheckBoxOn")
-                OpenPicker(row)
-            end
-            if TooltipGetOwner(GameTooltip) == this then ShowSwatchTooltip(this) end
-        end
-
-        local advRowCount = 0
-        local function CreateRow(section, item)
-            advRowCount = advRowCount + 1
-            local check = origCreateFrame("CheckButton", "ChromaticAdvancedCheck" .. advRowCount, adv, "OptionsCheckButtonTemplate")
-            check:SetWidth(ADV_CHECK_SIZE)
-            check:SetHeight(ADV_CHECK_SIZE)
-            check.tooltipText = item.tooltip
-
-            local text = getglobal(check:GetName() .. "Text")
-            text:ClearAllPoints()
-            text:SetPoint("LEFT", check, "RIGHT", 0, 1)
-            text:SetJustifyH("LEFT")
-            text:SetText(item.label)
-
-            -- Drawn like the stock color swatch: a light square behind the
-            -- tinted ChatFrameColorSwatch texture.
-            local swatch = origCreateFrame("Button", nil, adv)
-            swatch:SetWidth(ADV_SWATCH)
-            swatch:SetHeight(ADV_SWATCH)
-            swatch:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-            local border = swatch:CreateTexture(nil, "BACKGROUND")
-            border:SetWidth(ADV_SWATCH - 2)
-            border:SetHeight(ADV_SWATCH - 2)
-            border:SetPoint("CENTER", swatch, "CENTER", 0, 0)
-            border:SetTexture(1, 1, 1)
-            border:SetVertexColor(HIGHLIGHT_FONT_COLOR.r, HIGHLIGHT_FONT_COLOR.g, HIGHLIGHT_FONT_COLOR.b)
-            local color = swatch:CreateTexture(nil, "ARTWORK")
-            color:SetTexture("Interface\\ChatFrame\\ChatFrameColorSwatch")
-            color:SetAllPoints(swatch)
-            swatch.border = border
-            swatch.color  = color
-
-            local row = {
-                kind    = section.kind,
-                key     = item.key,
-                label   = item.label,
-                default = item.default,
-                check   = check,
-                text    = text,
-                swatch  = swatch,
-            }
-            check.row  = row
-            swatch.row = row
-
-            check:SetScript("OnClick", OnRowCheckClick)
-            check:SetScript("OnEnter", OnAdvCheckEnter)
-            check:SetScript("OnLeave", OnAdvTooltipLeave)
-            swatch:SetScript("OnClick", OnSwatchClick)
-            swatch:SetScript("OnEnter", OnSwatchEnter)
-            swatch:SetScript("OnLeave", OnSwatchLeave)
-            return row
-        end
-
-        advMaster = origCreateFrame("CheckButton", "ChromaticAdvancedCheckEnable", adv, "OptionsCheckButtonTemplate")
-        advMaster:SetWidth(26)
-        advMaster:SetHeight(26)
-        advMaster:SetPoint("TOPLEFT", advSubtitle, "BOTTOMLEFT", -2, -12)
-        advMaster.tooltipText = "Use the choices on this page. When off, every rarity, class name and element type is colored with its default color."
-        do
-            local label = getglobal(advMaster:GetName() .. "Text")
-            label:SetFontObject(GameFontHighlight)
-            label:ClearAllPoints()
-            label:SetPoint("LEFT", advMaster, "RIGHT", 0, 1)
-            label:SetText("Enable advanced options")
-            advMaster:SetHitRectInsets(0, -label:GetStringWidth(), 0, 0)
-        end
-
-        -- Section headers, each below the previous section's last row.
-        do
-            local anchor, anchorX, anchorY = advMaster, 2, -14
-            for k = 1, table.getn(ADV_SECTIONS) do
-                local section = ADV_SECTIONS[k]
-                local header = adv:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-                header:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", anchorX, anchorY)
-                header:SetJustifyH("LEFT")
-                header:SetText(section.title)
-                section.header = header
-
-                -- Shown when the feature is off on the main page.
-                local note = adv:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-                note:SetPoint("LEFT", header, "RIGHT", 8, 0)
-                note:SetJustifyH("LEFT")
-                note:SetText("(off on the Chromatic page)")
-                note:Hide()
-                section.note = note
-
-                section.rows = {}
-                for j = 1, table.getn(section.items) do
-                    section.rows[j] = CreateRow(section, section.items[j])
-                end
-
-                local lines = math.ceil(table.getn(section.rows) / ADV_COLUMNS)
-                anchor, anchorX, anchorY = header, 0, -(4 + lines * ADV_ROW_H + ADV_SECTION_GAP)
-            end
-        end
-
-        -- Page width in layout units. GetWidth is not used: for a page sized
-        -- by its anchors it is multiplied by the UI scale.
-        local function AdvPageWidth()
-            local width
-            if adv.GetUnscaledWidth then width = adv:GetUnscaledWidth() end
-            if type(width) ~= "number" or width <= 0 then
-                local left, right = adv:GetLeft(), adv:GetRight()
-                if left and right then width = right - left end
-            end
-            if type(width) ~= "number" or width < 240 then width = ADV_FALLBACK_WIDTH end
-            return width
-        end
-
-        -- Columns span the page up to the 16 px right margin. In each column
-        -- the swatches line up just past the column's longest name, so every
-        -- swatch sits next to its name and the room left over separates it
-        -- from the next column. A name too long for its room gets a smaller
-        -- font.
-        local advLayoutWidth
-        local function LayoutAdvanced()
-            local width = AdvPageWidth()
-            if width == advLayoutWidth then return end
-            advLayoutWidth = width
-
-            local colW   = math.floor((width - 32 + ADV_COL_GAP) / ADV_COLUMNS)
-            -- Most room a name may take: the swatch and the gap to the next
-            -- column still fit inside the column.
-            local labelW = colW - ADV_COL_GAP - ADV_SWATCH - ADV_CHECK_SIZE - ADV_LABEL_GAP
-            if labelW < 20 then labelW = 20 end
-
-            -- First pass: pick each name's font and find each column's
-            -- longest name, across all sections so the columns stay aligned.
-            local colTextW = {}
-            for c = 0, ADV_COLUMNS - 1 do colTextW[c] = 0 end
-            for k = 1, table.getn(ADV_SECTIONS) do
-                local section = ADV_SECTIONS[k]
-                for j = 1, table.getn(section.rows) do
-                    local row  = section.rows[j]
-                    local col  = math.mod(j - 1, ADV_COLUMNS)
-                    local text = row.text
-                    text:SetFontObject(GameFontHighlight)
-                    text:SetWidth(0)
-                    if text:GetStringWidth() > labelW then
-                        text:SetFontObject(GameFontHighlightSmall)
-                    end
-                    local textW = text:GetStringWidth()
-                    if textW > labelW then textW = labelW end
-                    row.textW = textW
-                    if textW > colTextW[col] then colTextW[col] = textW end
-                end
-            end
-            for c = 0, ADV_COLUMNS - 1 do
-                -- Rounded up with a pixel spare so the longest name is not
-                -- cut short.
-                local w = math.ceil(colTextW[c]) + 1
-                if w > labelW then w = labelW end
-                colTextW[c] = w
-            end
-
-            -- Second pass: place the checks, names and swatches.
-            for k = 1, table.getn(ADV_SECTIONS) do
-                local section = ADV_SECTIONS[k]
-                for j = 1, table.getn(section.rows) do
-                    local row  = section.rows[j]
-                    local col  = math.mod(j - 1, ADV_COLUMNS)
-                    local line = math.floor((j - 1) / ADV_COLUMNS)
-                    local nameW = colTextW[col]
-                    row.check:ClearAllPoints()
-                    row.check:SetPoint("TOPLEFT", section.header, "BOTTOMLEFT",
-                        -2 + col * colW, -4 - line * ADV_ROW_H)
-                    row.swatch:ClearAllPoints()
-                    row.swatch:SetPoint("LEFT", row.check, "LEFT",
-                        ADV_CHECK_SIZE + nameW + ADV_LABEL_GAP, 0)
-
-                    local text = row.text
-                    text:SetWidth(nameW)
-                    text:SetHeight(14)
-                    row.check:SetHitRectInsets(0, -row.textW, 0, 0)
-                end
-            end
-        end
-
-        local function SetCheckEnabled(check, text, enabled)
-            if enabled then
-                check:Enable()
-                text:SetTextColor(HIGHLIGHT_FONT_COLOR.r, HIGHLIGHT_FONT_COLOR.g, HIGHLIGHT_FONT_COLOR.b)
-            else
-                check:Disable()
-                text:SetTextColor(GRAY_FONT_COLOR.r, GRAY_FONT_COLOR.g, GRAY_FONT_COLOR.b)
-            end
-        end
-
-        local function UpdateAdvanced()
-            local cfg = ChromaticConfig
-            if not cfg then return end
-            local on = cfg.advanced and true or false
-            advMaster:SetChecked(on and 1 or nil)
-            for k = 1, table.getn(ADV_SECTIONS) do
-                local section = ADV_SECTIONS[k]
-                local store = AdvStore(section.kind)
-                if on then
-                    section.header:SetTextColor(NORMAL_FONT_COLOR.r, NORMAL_FONT_COLOR.g, NORMAL_FONT_COLOR.b)
-                else
-                    section.header:SetTextColor(GRAY_FONT_COLOR.r, GRAY_FONT_COLOR.g, GRAY_FONT_COLOR.b)
-                end
-                if cfg[section.option] then section.note:Hide() else section.note:Show() end
-                for j = 1, table.getn(section.rows) do
-                    local row = section.rows[j]
-                    row.check:SetChecked((not store.off[row.key]) and 1 or nil)
-                    SetCheckEnabled(row.check, row.text, on)
-                    if on then
-                        row.swatch:Enable()
-                        row.swatch:SetAlpha(1)
-                    else
-                        row.swatch:Disable()
-                        row.swatch:SetAlpha(0.4)
-                    end
-                    UpdateSwatch(row)
-                end
-            end
-        end
-
-        advMaster:SetScript("OnClick", function()
-            if not ChromaticConfig then return end
-            local checked = this:GetChecked() and true or false
-            if checked then
-                PlaySound("igMainMenuOptionCheckBoxOn")
-            else
-                PlaySound("igMainMenuOptionCheckBoxOff")
-                ClosePicker()
-            end
-            ChromaticConfig.advanced = checked
-            ApplyAdvanced()
-            UpdateAdvanced()
+        local showSwatch = swatch:GetScript("OnEnter")
+        local hideSwatch = swatch:GetScript("OnLeave")
+        swatch:SetScript("OnEnter", function()
+            HideRowTooltip(row)
+            if showSwatch then showSwatch(swatch) end
         end)
-        advMaster:SetScript("OnEnter", OnAdvCheckEnter)
-        advMaster:SetScript("OnLeave", OnAdvTooltipLeave)
-
-        adv:SetScript("OnShow", function()
-            LayoutAdvanced()
-            UpdateAdvanced()
-        end)
-        -- The options window can size the page after showing it.
-        adv:SetScript("OnSizeChanged", function()
-            LayoutAdvanced()
-        end)
-        -- Leaving the page closes the Color Picker; the color so far is kept.
-        adv:SetScript("OnHide", function()
-            ClosePicker()
-        end)
-
-        adv.refresh = function()
-            LayoutAdvanced()
-            UpdateAdvanced()
-        end
-
-        adv.okay   = function() end
-        adv.cancel = function() end
-
-        adv.default = function()
-            local cfg = ChromaticConfig
-            if not cfg then return end
-            ClosePicker()
-            cfg.advanced = false
-            for k = 1, table.getn(ADV_KINDS) do
-                local t = cfg.adv[ADV_KINDS[k]]
-                wipe(t.off)
-                wipe(t.color)
+        swatch:SetScript("OnLeave", function()
+            if hideSwatch then hideSwatch(swatch) end
+            if control:IsMouseOver() and not swatch:IsMouseOver() then
+                ShowRowTooltip(control)
             end
-            ApplyAdvanced()
-            UpdateAdvanced()
-        end
-
-        InterfaceOptions_AddCategory(adv)
+        end)
     end
-    CreateAdvancedPanel()
+
+    ChromaticAdvancedGridMixin = {}
+
+    function ChromaticAdvancedGridMixin:OnLoad()
+        self.controls = {}
+        self.activeCount = 0
+    end
+
+    function ChromaticAdvancedGridMixin:Layout()
+        local width = self.GetUnscaledWidth and self:GetUnscaledWidth() or self:GetWidth()
+        if not width or width <= 0 then return end
+        local columnWidth = (width + ADV_COLUMN_GAP) / ADV_COLUMNS
+        local controlWidth = columnWidth - ADV_COLUMN_GAP
+        for i = 1, self.activeCount do
+            local control = self.controls[i]
+            control:ClearAllPoints()
+            control:SetPoint("TOPLEFT", self, "TOPLEFT",
+                math.mod(i - 1, ADV_COLUMNS) * columnWidth,
+                -math.floor((i - 1) / ADV_COLUMNS) * ADV_ROW_PITCH)
+            control:SetWidth(controlWidth)
+            control:SetHeight(ADV_ROW_HEIGHT)
+        end
+    end
+
+    function ChromaticAdvancedGridMixin:Init(initializer)
+        self:Release()
+        local items = initializer.data.items
+        local count = table.getn(items)
+        self.activeCount = count
+        self:SetHeight(AdvGridHeight(count))
+
+        for i = 1, count do
+            local item = items[i]
+            local control = self.controls[i]
+            if not control then
+                control = origCreateFrame("Frame", nil, self, "SettingsCheckboxWithColorSwatchControlTemplate")
+                control.ColorSwatch:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+                control.GetElementData = function(frame) return frame.scrollBoxElementData end
+                local level = control.Tooltip:GetFrameLevel() + 2
+                control.Checkbox:SetFrameLevel(level)
+                control.ColorSwatch:SetFrameLevel(level)
+                self.controls[i] = control
+            end
+            item.control = control
+            control.ColorSwatch.item = item
+            control.scrollBoxElementData = item.initializer
+            control:Init(item.initializer)
+
+            -- Init can move these back, so they are anchored after it.
+            control.Checkbox:ClearAllPoints()
+            control.Checkbox:SetPoint("LEFT", control, "LEFT", 0, 0)
+            control.ColorSwatch:ClearAllPoints()
+            control.Text:SetFontObject(GameFontNormalSmall)
+            control.Text:ClearAllPoints()
+            control.ColorSwatch:SetPoint("LEFT", control, "LEFT", SwatchOffset(control), 0)
+            control.Text:SetPoint("LEFT", control.Checkbox, "RIGHT", 4, 0)
+            control.Text:SetPoint("RIGHT", control.ColorSwatch, "LEFT", -6, 0)
+            control.Text:SetJustifyH("LEFT")
+            control.Tooltip:ClearAllPoints()
+            control.Tooltip:SetAllPoints(control)
+            BindTooltips(control)
+            control:Show()
+        end
+        self:Layout()
+    end
+
+    function ChromaticAdvancedGridMixin:Release()
+        for i = 1, self.activeCount do
+            local control = self.controls[i]
+            local item = control.ColorSwatch.item
+            if item and item.control == control then item.control = nil end
+            control.ColorSwatch.item = nil
+            control:Release()
+            control.scrollBoxElementData = nil
+            control:Hide()
+        end
+        self.activeCount = 0
+    end
+
+    function ChromaticAdvancedGridMixin:OnHide()
+        ClosePicker()
+    end
+
+    local function AddAdvancedSection(section)
+        local header = CreateSettingsListSectionHeaderInitializer(section.title)
+        header.customNameUpdateFunc = function()
+            return section.title .. (ChromaticConfig[section.option] and "" or " (off)")
+        end
+        header.GetExtent = function() return ADV_HEADER_HEIGHT end
+        header:AddSearchTags(section.title)
+        advancedLayout:AddInitializer(header)
+
+        local settings = {}
+        for i = 1, table.getn(section.items) do
+            AddAdvancedItem(section, section.items[i], settings)
+        end
+        local extent = AdvGridHeight(table.getn(section.items))
+        local grid = Settings.CreatePanelInitializer("ChromaticAdvancedGridTemplate", {
+            items = section.items,
+            settings = settings,
+        })
+        grid.GetExtent = function() return extent end
+        grid:AddSearchTags(section.title)
+        advancedLayout:AddInitializer(grid)
+    end
+
+    for i = 1, table.getn(sections) do
+        AddAdvancedSection(sections[i])
+    end
+
+    local function ResetAdvancedColors()
+        for i = 1, table.getn(sections) do
+            local items = sections[i].items
+            for j = 1, table.getn(items) do
+                local item = items[j]
+                ItemStore(item).color[item.key] = nil
+                UpdateSwatch(item)
+            end
+        end
+        ClosePicker()
+        ApplyAdvancedSoon()
+        EventRegistry:TriggerEvent("SETTINGS_HEADER_TEXT_UPDATE")
+    end
+
+    EventRegistry:RegisterCallback("Settings.Defaulted", ResetAdvancedColors)
+    EventRegistry:RegisterCallback("Settings.CategoryDefaulted", function(_, category)
+        if category == advancedCategory then
+            ResetAdvancedColors()
+        elseif category == mainCategory then
+            EventRegistry:TriggerEvent("SETTINGS_HEADER_TEXT_UPDATE")
+        end
+    end)
+end
+
+if Settings and SettingsRegistrar and Settings.RegisterVerticalLayoutCategory then
+    SettingsRegistrar:AddRegistrant(RegisterOptions)
 end
